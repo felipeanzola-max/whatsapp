@@ -38,7 +38,7 @@ func insertPolicySend(t *testing.T, db *sql.DB, id, recipient, sendType, text, s
 
 func policyCheck(t *testing.T, db *sql.DB, limit int, now time.Time, send pendingSend) *sendRefusal {
 	t.Helper()
-	refusal, err := checkSendPolicy(t.Context(), db, limit, now, send)
+	refusal, err := checkSendPolicy(t.Context(), db, sendRules{DailyLimit: limit}, now, send)
 	if err != nil {
 		t.Fatalf("checkSendPolicy: %v", err)
 	}

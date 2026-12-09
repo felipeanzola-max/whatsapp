@@ -98,6 +98,15 @@ type Config struct {
 	// other send rules are enforced at confirm: see send_policy.go.
 	DailySendLimit int
 
+	// AllowFirstMessages (WHATSAPP_ALLOW_FIRST_MESSAGES, default false) lets
+	// confirm send into a chat with no conversation yet, skipping the
+	// no_existing_conversation rule. AllowRepeatedText
+	// (WHATSAPP_ALLOW_REPEATED_TEXT, default false) lets the same text go to
+	// several chats, skipping same_text_to_several_chats. Neither touches
+	// broadcast_not_allowed or DailySendLimit. See send_policy.go.
+	AllowFirstMessages bool
+	AllowRepeatedText  bool
+
 	// APIToken (WHATSAPP_API_TOKEN), when set, is required as a bearer token
 	// on every API request: see api_token.go. Never logged.
 	APIToken string
@@ -162,6 +171,8 @@ func LoadConfig() (*Config, error) {
 		DeviceName:              getenv("WHATSAPP_DEVICE_NAME", ""),
 		FullHistory:             getenvBool("WHATSAPP_FULL_HISTORY", false),
 		DailySendLimit:          getenvInt("WHATSAPP_DAILY_SEND_LIMIT", 10),
+		AllowFirstMessages:      getenvBool("WHATSAPP_ALLOW_FIRST_MESSAGES", false),
+		AllowRepeatedText:       getenvBool("WHATSAPP_ALLOW_REPEATED_TEXT", false),
 		APIToken:                getenv("WHATSAPP_API_TOKEN", ""),
 		ExitWithParent:          getenvBool("WHATSAPP_EXIT_WITH_PARENT", false),
 	}
