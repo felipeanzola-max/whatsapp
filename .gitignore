@@ -8,16 +8,45 @@ audit.log.*
 *.db-shm
 *.db-wal
 
-# Secrets and config
+# Secrets and config. Every .env anywhere in the tree (root and
+# whatsapp-bridge/), except the documented template.
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+*.pem
+*.key
+
+# WhatsApp session and message stores (whatsmeow keys live in these DBs),
+# in any folder and under any SQLite name. Never commit: re-pairing would be
+# needed and the history would leak.
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*-wal
+*-shm
+bridge.port
+
+# Downloaded media and kept voice notes
+*.ogg
+*.oga
+*.opus
+*.mp3
+*.m4a
+*.wav
+*.aac
+
+# Logs
+*.log
+*.log.*
+logs/
 
 # Go
 whatsapp-bridge/whatsapp-bridge
 whatsapp-bridge/whatsapp-bridge.exe
 prospect-api/prospect-api.exe
 whatsapp-bridge/bin/
+*.exe
+*.dylib
 whatsapp-bridge/vendor/
 prospect-api/prospect-api
 prospect-api/bin/
