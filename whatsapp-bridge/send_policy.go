@@ -35,6 +35,28 @@ import (
 //
 // Messages to the account's own chat ("message yourself") are exempt from
 // 2 to 4: writing to yourself is not messaging anyone.
+//
+// Rules 2 and 3 can be turned off by the operator, each on its own:
+// cfg.AllowFirstMessages (WHATSAPP_ALLOW_FIRST_MESSAGES) skips 2 and
+// cfg.AllowRepeatedText (WHATSAPP_ALLOW_REPEATED_TEXT) skips 3. Both are off
+// by default. Rules 1 and 4 cannot be turned off.
+
+// sendRules is the part of the config the rules read. refuseSend builds it
+// from s.cfg, so the check before the media upload and the one under the lock
+// at the flip to 'confirmed' always apply the same switches.
+type sendRules struct {
+	DailyLimit         int
+	AllowFirstMessages bool
+	AllowRepeatedText  bool
+}
+
+func sendRulesFromConfig(cfg *Config) sendRules {
+	return sendRules{
+		DailyLimit:         cfg.DailySendLimit,
+		AllowFirstMessages: cfg.AllowFirstMessages,
+		AllowRepeatedText:  cfg.AllowRepeatedText,
+	}
+}
 
 const (
 	duplicateMinRunes = 20
@@ -66,7 +88,8 @@ type pendingSend struct {
 }
 
 // checkSendPolicy returns nil when the send may go, or the refusal to return.
-func checkSendPolicy(ctx context.Context, db *sql.DB, limit int, now time.Time, send pendingSend) (*sendRefusal, error) {
+func checkSendPolicy(ctx context.Context, db *sql.DB, rules sendRules, now time.Time, send pendingSend) (*sendRefusal, error) {
+	limit := rules.DailyLimit
 	if isBroadcastJID(send.RecipientJID) {
 		return &sendRefusal{
 			Status:  403,
@@ -88,22 +111,24 @@ func checkSendPolicy(ctx context.Context, db *sql.DB, limit int, now time.Time, 
 		return &sendRefusal{Status: 429, Error: "daily_send_limit", Details: "Sending is turned off on this WhatsApp bridge.", DailyLimit: limit}, nil
 	}
 
-	var exists int
-	err = db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE chat_jid IN (`+inClausePlaceholders(len(aliases))+`)
-		 AND type NOT IN ('system', 'reaction') LIMIT 1)`,
-		jidsToArgs(aliases)...,
-	).Scan(&exists)
-	if err != nil {
-		return nil, fmt.Errorf("existing-conversation check: %w", err)
-	}
-	if exists == 0 {
-		return &sendRefusal{
-			Status:         403,
-			Error:          "no_existing_conversation",
-			Details:        "This WhatsApp bridge sends only into conversations that already exist, never a first message to someone new. Send the first message yourself in WhatsApp.",
-			OpenInWhatsApp: link,
-		}, nil
+	if !rules.AllowFirstMessages {
+		var exists int
+		err = db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE chat_jid IN (`+inClausePlaceholders(len(aliases))+`)
+			 AND type NOT IN ('system', 'reaction') LIMIT 1)`,
+			jidsToArgs(aliases)...,
+		).Scan(&exists)
+		if err != nil {
+			return nil, fmt.Errorf("existing-conversation check: %w", err)
+		}
+		if exists == 0 {
+			return &sendRefusal{
+				Status:         403,
+				Error:          "no_existing_conversation",
+				Details:        "This WhatsApp bridge sends only into conversations that already exist, never a first message to someone new. Send the first message yourself in WhatsApp.",
+				OpenInWhatsApp: link,
+			}, nil
+		}
 	}
 	if send.SendType == "reaction" {
 		return nil, nil
@@ -124,7 +149,7 @@ func checkSendPolicy(ctx context.Context, db *sql.DB, limit int, now time.Time, 
 		}, nil
 	}
 
-	if norm := normalizeSendText(send.Text); len([]rune(norm)) >= duplicateMinRunes {
+	if norm := normalizeSendText(send.Text); !rules.AllowRepeatedText && len([]rune(norm)) >= duplicateMinRunes {
 		dup, err := sentElsewhere(ctx, db, norm, appendNew(aliases, send.Own...), now.Add(-duplicateWindow))
 		if err != nil {
 			return nil, err
@@ -146,7 +171,7 @@ func checkSendPolicy(ctx context.Context, db *sql.DB, limit int, now time.Time, 
 // the log.
 func (s *Server) refuseSend(w http.ResponseWriter, r *http.Request, send pendingSend) bool {
 	send.Own, send.Alts = s.ownJIDs(), s.altJIDs(r.Context(), send.RecipientJID)
-	refusal, err := checkSendPolicy(r.Context(), s.db, s.cfg.DailySendLimit, time.Now(), send)
+	refusal, err := checkSendPolicy(r.Context(), s.db, sendRulesFromConfig(s.cfg), time.Now(), send)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "send rules check failed", Details: err.Error()})
 		return true
