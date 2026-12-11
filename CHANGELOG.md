@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Two of the send rules can be turned off, each on its own.** `WHATSAPP_ALLOW_FIRST_MESSAGES=true` skips `403 no_existing_conversation`, so a message can go to someone with no conversation yet; `WHATSAPP_ALLOW_REPEATED_TEXT=true` skips `403 same_text_to_several_chats`, so the same text can go to several chats (a welcome message, say). Both default to `false`, which keeps today's behavior. They apply in both places `confirm_send` runs the rules: before any media upload and again under the lock at the flip to `confirmed`. `broadcast_not_allowed` and `WHATSAPP_DAILY_SEND_LIMIT` cannot be turned off.
 
+### Changed
+
+- **The daily limit counts new contacts, not messages.** `WHATSAPP_DAILY_SEND_LIMIT` (default now `100`) caps how many NEW people get a message in a local calendar day. A person is new when neither side had written before today: no message in their `@s.whatsapp.net` chat or their `@lid` chat dated before local midnight, and no send to them before then. Replies and messages into chats that already existed are neither counted nor refused; a new person counts once however many messages they get; groups do not count. `0` still turns sending off. The refusal keeps its code `429 daily_send_limit` and now carries `new_contacts_today` and `new_contact_limit` (`daily_limit` stays, with the same value; `sent_today` is gone). `/api/status` adds `new_contacts_today` and `new_contact_limit`; `sends_today` stays as the total sent today, for information only, and `daily_send_limit` stays as the old name of `new_contact_limit`.
+
 ### Fixed
 
 - **The bridge connects to WhatsApp again.** WhatsApp refused the old client version (405 Client outdated), so the bridge stayed offline. `whatsmeow` is updated to the 2026-12-08 pin (103 upstream commits). The upstream diff was read: no new network hosts, no process execution; one additive database column (`whatsmeow_chat_settings.wasa_root_secret_id`). The session database is migrated forward, so an older bridge binary will not open it afterwards.

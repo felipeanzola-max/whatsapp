@@ -29,9 +29,14 @@ import (
 //  3. Never the same text to several chats: a text of at least
 //     duplicateMinRunes characters already sent to a different chat within
 //     duplicateWindow is refused. That is the burst pattern WhatsApp bans.
-//  4. At most cfg.DailySendLimit messages a local calendar day. A message to
-//     a group counts like any other. Reactions do not count, but a limit of 0
-//     stops them too: 0 means no sending at all.
+//  4. At most cfg.DailySendLimit NEW contacts a local calendar day. A contact
+//     is new when neither side had written in its chat before today: no
+//     message (not a system notice, not a reaction) in its @s.whatsapp.net or
+//     its @lid chat dated before local midnight, and no send to it before
+//     then. Replies and messages into chats that already existed are not
+//     counted and never refused by this rule; a new contact counts once
+//     however many messages it gets. Groups are not contacts and do not
+//     count. A limit of 0 still means no sending at all, reactions included.
 //
 // Messages to the account's own chat ("message yourself") are exempt from
 // 2 to 4: writing to yourself is not messaging anyone.
@@ -64,14 +69,16 @@ const (
 )
 
 // sendPolicyMu holds the rules check and the flip to 'confirmed' together,
-// so two confirms racing at 9 of 10 cannot both pass.
+// so two confirms racing at 99 of 100 new contacts cannot both pass.
 var sendPolicyMu sync.Mutex
 
 type sendRefusal struct {
-	Status         int    `json:"-"`
-	Error          string `json:"error"`
-	Details        string `json:"details"`
-	SentToday      int    `json:"sent_today,omitempty"`
+	Status           int    `json:"-"`
+	Error            string `json:"error"`
+	Details          string `json:"details"`
+	NewContactsToday int    `json:"new_contacts_today,omitempty"`
+	NewContactLimit  int    `json:"new_contact_limit,omitempty"`
+	// DailyLimit is NewContactLimit under its old name, for callers that read it.
 	DailyLimit     int    `json:"daily_limit,omitempty"`
 	OpenInWhatsApp string `json:"open_in_whatsapp,omitempty"`
 }
@@ -134,19 +141,37 @@ func checkSendPolicy(ctx context.Context, db *sql.DB, rules sendRules, now time.
 		return nil, nil
 	}
 
-	sentToday, err := countSendsSince(ctx, db, localMidnight(now), send.Own)
+	if limit == 0 {
+		return &sendRefusal{Status: 429, Error: "daily_send_limit", Details: "Sending is turned off on this WhatsApp bridge.", DailyLimit: limit}, nil
+	}
+	midnight := localMidnight(now)
+	isNew, err := isNewContact(ctx, db, send.RecipientJID, aliases, midnight)
 	if err != nil {
 		return nil, err
 	}
-	if sentToday >= limit {
-		return &sendRefusal{
-			Status:         429,
-			Error:          "daily_send_limit",
-			Details:        fmt.Sprintf("This WhatsApp bridge sends at most %d messages a day, and %d went out today. Copy this one and send it yourself in WhatsApp.", limit, sentToday),
-			SentToday:      sentToday,
-			DailyLimit:     limit,
-			OpenInWhatsApp: link,
-		}, nil
+	if isNew {
+		people, err := newContactsSince(ctx, db, midnight, send.Own)
+		if err != nil {
+			return nil, err
+		}
+		already := false
+		for _, person := range people {
+			if overlaps(person, aliases) {
+				already = true
+				break
+			}
+		}
+		if !already && len(people) >= limit {
+			return &sendRefusal{
+				Status:           429,
+				Error:            "daily_send_limit",
+				Details:          fmt.Sprintf("This WhatsApp bridge writes to at most %d new contacts a day, and %d were written to today. Replies and chats that already existed are not limited. Copy this one and send it yourself in WhatsApp.", limit, len(people)),
+				NewContactsToday: len(people),
+				NewContactLimit:  limit,
+				DailyLimit:       limit,
+				OpenInWhatsApp:   link,
+			}, nil
+		}
 	}
 
 	if norm := normalizeSendText(send.Text); !rules.AllowRepeatedText && len([]rune(norm)) >= duplicateMinRunes {
@@ -241,6 +266,98 @@ func countSendsSince(ctx context.Context, db *sql.DB, t time.Time, own []string)
 		return 0, fmt.Errorf("daily send count: %w", err)
 	}
 	return n, nil
+}
+
+// isPersonJID reports whether jid is one person's chat (a phone number or a
+// LID), the only kind of chat that can be a new contact.
+func isPersonJID(jid string) bool {
+	return strings.HasSuffix(jid, "@s.whatsapp.net") || strings.HasSuffix(jid, "@lid")
+}
+
+// isNewContact reports whether recipient is a person nobody had written to,
+// or heard from, before midnight: none of its JIDs (aliases, which hold the
+// @s.whatsapp.net and the @lid form) has a stored message dated before then,
+// and no send to them was confirmed before then.
+func isNewContact(ctx context.Context, db *sql.DB, recipient string, aliases []string, midnight time.Time) (bool, error) {
+	if !isPersonJID(recipient) {
+		return false, nil
+	}
+	in := inClausePlaceholders(len(aliases))
+	args := append(jidsToArgs(aliases), midnight.Unix())
+	args = append(args, jidsToArgs(aliases)...)
+	args = append(args, midnight.Unix())
+	var before int
+	err := db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM messages WHERE chat_jid IN (`+in+`)
+		   AND type NOT IN ('system', 'reaction') AND timestamp < ?)
+		 OR EXISTS (SELECT 1 FROM sends WHERE recipient_jid IN (`+in+`)
+		   AND status IN ('confirmed', 'sent') AND confirmed_at < ?)`,
+		args...,
+	).Scan(&before)
+	if err != nil {
+		return false, fmt.Errorf("new contact check: %w", err)
+	}
+	return before == 0, nil
+}
+
+// newContactsSince lists the new contacts written to since midnight, one
+// entry per person (the JIDs known for them), leaving out the account's own
+// chat, reactions and failed sends. A person written to through both their
+// phone JID and their LID is one entry.
+func newContactsSince(ctx context.Context, db *sql.DB, midnight time.Time, own []string) ([][]string, error) {
+	query := `SELECT DISTINCT recipient_jid FROM sends WHERE status IN ('confirmed', 'sent') AND send_type != 'reaction' AND confirmed_at >= ?`
+	args := []any{midnight.Unix()}
+	if len(own) > 0 {
+		query += ` AND recipient_jid NOT IN (` + inClausePlaceholders(len(own)) + `)`
+		args = append(args, jidsToArgs(own)...)
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("new contacts count: %w", err)
+	}
+	var recipients []string
+	for rows.Next() {
+		var jid string
+		if err := rows.Scan(&jid); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		recipients = append(recipients, jid)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	var people [][]string
+	for _, jid := range recipients {
+		if !isPersonJID(jid) {
+			continue
+		}
+		aliases, err := resolveAliases(ctx, db, jid)
+		if err != nil {
+			return nil, err
+		}
+		merged := false
+		for i, person := range people {
+			if overlaps(person, aliases) {
+				people[i] = appendNew(person, aliases...)
+				merged = true
+				break
+			}
+		}
+		if merged {
+			continue
+		}
+		isNew, err := isNewContact(ctx, db, jid, aliases, midnight)
+		if err != nil {
+			return nil, err
+		}
+		if isNew {
+			people = append(people, aliases)
+		}
+	}
+	return people, nil
 }
 
 // sentElsewhere reports whether `norm` already went to a chat outside

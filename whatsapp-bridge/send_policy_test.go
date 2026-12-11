@@ -91,45 +91,135 @@ func TestSendPolicyOnlySendsIntoConversationsThatExist(t *testing.T) {
 	}
 }
 
-func TestSendPolicyCapsMessagesPerDayAndGroupsCount(t *testing.T) {
+func newContactCheck(t *testing.T, db *sql.DB, limit int, now time.Time, send pendingSend) *sendRefusal {
+	t.Helper()
+	refusal, err := checkSendPolicy(t.Context(), db, sendRules{DailyLimit: limit, AllowFirstMessages: true, AllowRepeatedText: true}, now, send)
+	if err != nil {
+		t.Fatalf("checkSendPolicy: %v", err)
+	}
+	return refusal
+}
+
+func insertPolicyMessageAt(t *testing.T, db *sql.DB, id, chat string, at time.Time) {
+	t.Helper()
+	if _, err := db.Exec(
+		`INSERT INTO messages (id, chat_jid, timestamp, type, content_text) VALUES (?, ?, ?, 'text', 'hola')`,
+		id, chat, at.Unix(),
+	); err != nil {
+		t.Fatalf("insert message %s: %v", id, err)
+	}
+}
+
+func insertPolicyAlias(t *testing.T, db *sql.DB, a, b string) {
+	t.Helper()
+	if _, err := db.Exec(
+		`INSERT INTO jid_aliases (jid_a, jid_b, discovered_at, source) VALUES (?, ?, 1, 'test'), (?, ?, 1, 'test')`,
+		a, b, b, a,
+	); err != nil {
+		t.Fatalf("insert alias: %v", err)
+	}
+}
+
+func newNumber(i int) string { return fmt.Sprintf("1555560%04d@s.whatsapp.net", i) }
+
+// Chats that already existed before today are never limited: not replies,
+// not groups, not many messages to the same person.
+func TestSendPolicyExistingChatsAreNotLimited(t *testing.T) {
 	db := newSendsTestDB(t)
 	insertPolicyMessage(t, db, "m1", policyPhone, "text")
 	insertPolicyMessage(t, db, "m2", policyGroup, "text")
 	now := noon()
-	yesterday := now.Add(-24 * time.Hour)
-
-	// What does not use up today: yesterday's sends, failed sends, reactions,
-	// drafts never confirmed.
-	for i := range 10 {
-		insertPolicySend(t, db, fmt.Sprintf("y%d", i), policyPhone, "text", fmt.Sprintf("y %d", i), "sent", yesterday)
-	}
-	insertPolicySend(t, db, "failed", policyPhone, "text", "f", "failed", now)
-	insertPolicySend(t, db, "reaction", policyPhone, "reaction", "👍", "sent", now)
-	insertPolicySend(t, db, "draft", policyPhone, "text", "d", "draft", now)
-
-	// Nine today, three of them to a group.
-	for i := range 9 {
+	for i := range 150 {
 		to := policyPhone
-		if i < 3 {
+		if i%3 == 0 {
 			to = policyGroup
 		}
-		insertPolicySend(t, db, fmt.Sprintf("t%d", i), to, "text", fmt.Sprintf("today %d", i), "sent", now.Add(-time.Duration(i)*time.Minute))
+		insertPolicySend(t, db, fmt.Sprintf("t%d", i), to, "text", fmt.Sprintf("today %d", i), "sent", now)
 	}
-	if got := policyCheck(t, db, 10, now, pendingSend{RecipientJID: policyGroup, SendType: "text", Text: "the tenth"}); got != nil {
-		t.Fatalf("the tenth send of the day was refused: %+v", got)
+	for _, to := range []string{policyPhone, policyGroup} {
+		if got := policyCheck(t, db, 10, now, pendingSend{RecipientJID: to, SendType: "text", Text: "one more"}); got != nil {
+			t.Fatalf("150 sends into existing chats used up the day for %s: %+v", to, got)
+		}
 	}
+	people, err := newContactsSince(t.Context(), db, localMidnight(now), nil)
+	if err != nil || len(people) != 0 {
+		t.Fatalf("new contacts today = %v (%v), want none", people, err)
+	}
+}
 
-	insertPolicySend(t, db, "t9", policyGroup, "text", "the tenth", "confirmed", now)
-	got := policyCheck(t, db, 10, now, pendingSend{RecipientJID: policyPhone, SendType: "text", Text: "the eleventh"})
-	if got == nil || got.Error != "daily_send_limit" || got.Status != 429 || got.SentToday != 10 || got.DailyLimit != 10 {
-		t.Fatalf("the eleventh send: got %+v, want 429 daily_send_limit at 10 of 10", got)
+// At most `limit` new contacts a day; a new contact counts once however many
+// messages it gets; failed sends, reactions, drafts and yesterday's sends do
+// not use up the day.
+func TestSendPolicyCapsNewContactsPerDay(t *testing.T) {
+	db := newSendsTestDB(t)
+	now := noon()
+	yesterday := now.Add(-24 * time.Hour)
+	insertPolicyMessage(t, db, "m1", policyPhone, "text")
+
+	// Yesterday's first message to newNumber(90) makes it an existing chat today.
+	insertPolicySend(t, db, "y", newNumber(90), "text", "ayer", "sent", yesterday)
+	insertPolicySend(t, db, "failed", newNumber(91), "text", "f", "failed", now)
+	insertPolicySend(t, db, "reaction", newNumber(92), "reaction", "👍", "sent", now)
+	insertPolicySend(t, db, "draft", newNumber(93), "text", "d", "draft", now)
+
+	// Three new contacts today, the first one three times.
+	for i := range 3 {
+		insertPolicySend(t, db, fmt.Sprintf("n%d", i), newNumber(i), "text", fmt.Sprintf("hola %d", i), "sent", now)
 	}
-	if !strings.HasPrefix(got.OpenInWhatsApp, "https://wa.me/15555550100?text=") {
+	insertPolicySend(t, db, "n0b", newNumber(0), "text", "otra", "sent", now)
+	insertPolicySend(t, db, "n0c", newNumber(0), "text", "y otra", "confirmed", now)
+	// Someone who wrote first today is new too.
+	insertPolicyMessageAt(t, db, "in4", newNumber(4), now.Add(-time.Hour))
+
+	if got := newContactCheck(t, db, 4, now, pendingSend{RecipientJID: newNumber(4), SendType: "text", Text: "la cuarta"}); got != nil {
+		t.Fatalf("the fourth new contact of four was refused: %+v", got)
+	}
+	insertPolicySend(t, db, "n4", newNumber(4), "text", "la cuarta", "confirmed", now)
+
+	got := newContactCheck(t, db, 4, now, pendingSend{RecipientJID: newNumber(5), SendType: "text", Text: "la quinta"})
+	if got == nil || got.Error != "daily_send_limit" || got.Status != 429 || got.NewContactsToday != 4 || got.NewContactLimit != 4 || got.DailyLimit != 4 {
+		t.Fatalf("the fifth new contact: got %+v, want 429 daily_send_limit at 4 of 4", got)
+	}
+	if !strings.HasPrefix(got.OpenInWhatsApp, "https://wa.me/15555600005?text=") {
 		t.Errorf("open_in_whatsapp = %q, want the wa.me link to copy it by hand", got.OpenInWhatsApp)
 	}
-	// A reaction is not a message and still goes.
-	if got := policyCheck(t, db, 10, now, pendingSend{RecipientJID: policyPhone, SendType: "reaction", Text: "👍"}); got != nil {
+
+	// At the limit, these still go: a new contact already written to today,
+	// an existing chat, yesterday's first contact, a reaction.
+	for _, to := range []string{newNumber(0), newNumber(4), policyPhone, newNumber(90)} {
+		if got := newContactCheck(t, db, 4, now, pendingSend{RecipientJID: to, SendType: "text", Text: "seguimos"}); got != nil {
+			t.Errorf("%s at the limit was refused: %+v", to, got)
+		}
+	}
+	if got := newContactCheck(t, db, 4, now, pendingSend{RecipientJID: newNumber(5), SendType: "reaction", Text: "👍"}); got != nil {
 		t.Errorf("a reaction at the limit was refused: %+v", got)
+	}
+}
+
+// A person's phone JID and LID are one contact: history in either chat makes
+// them existing, and writing to both today counts once.
+func TestSendPolicyNewContactsAcrossPhoneAndLID(t *testing.T) {
+	db := newSendsTestDB(t)
+	now := noon()
+	insertPolicyAlias(t, db, policyPhone, policyLID)
+
+	insertPolicySend(t, db, "a", policyPhone, "text", "hola", "sent", now)
+	insertPolicySend(t, db, "b", policyLID, "text", "hola otra vez", "sent", now)
+	people, err := newContactsSince(t.Context(), db, localMidnight(now), nil)
+	if err != nil || len(people) != 1 {
+		t.Fatalf("phone + LID today = %v (%v), want one new contact", people, err)
+	}
+	if got := newContactCheck(t, db, 1, now, pendingSend{RecipientJID: policyLID, SendType: "text", Text: "tercera"}); got != nil {
+		t.Fatalf("the same person by LID at 1 of 1 was refused: %+v", got)
+	}
+
+	// History before today in the LID chat makes the phone JID an existing chat.
+	db2 := newSendsTestDB(t)
+	insertPolicyAlias(t, db2, policyPhone, policyLID)
+	insertPolicyMessageAt(t, db2, "old", policyLID, now.Add(-48*time.Hour))
+	insertPolicySend(t, db2, "x", newNumber(1), "text", "hola", "sent", now)
+	if got := newContactCheck(t, db2, 1, now, pendingSend{RecipientJID: policyPhone, SendType: "text", Text: "hola"}); got != nil {
+		t.Fatalf("a contact with LID history was treated as new: %+v", got)
 	}
 }
 

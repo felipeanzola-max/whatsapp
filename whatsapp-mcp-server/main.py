@@ -926,8 +926,9 @@ async def send_message(recipient_jid: str, text: str) -> dict[str, Any]:
 
     Never use this for mass messages. The bridge refuses, at confirm: a first
     message to someone with no conversation yet, the same text to several
-    chats, broadcast lists, status and channels, and more than the daily limit
-    (10 by default; a group counts like any other chat). Drafting is never
+    chats, broadcast lists, status and channels, and a first message to more than
+    the daily limit of NEW contacts (100 by default: people with no chat history
+    before today; replies and existing chats are not limited). Drafting is never
     limited: past a refusal, give the person the draft and the link the error
     carries so they send it themselves.
     """
@@ -994,7 +995,8 @@ async def confirm_send(draft_id: str) -> dict[str, Any]:
         410: draft expired (>1 hour since creation)
         403: the send rules refused it (no existing conversation, the same text
              already sent to another chat, or a broadcast/status/channel)
-        429: the daily send limit is reached
+        429: the daily limit of new contacts is reached (replies and existing
+             chats are never refused by it)
         400: a bad request
 
     Errors (raised, because the message may have gone out):

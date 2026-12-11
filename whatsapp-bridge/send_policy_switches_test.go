@@ -115,12 +115,12 @@ func TestSwitchesDoNotTouchBroadcastsOrTheDailyLimit(t *testing.T) {
 
 	atLimit := func(db testDB) {
 		for i := range 10 {
-			insertPolicySend(db.t, db.db, fmt.Sprintf("t%d", i), policyPhone, "text", fmt.Sprintf("today %d", i), "sent", noon())
+			insertPolicySend(db.t, db.db, fmt.Sprintf("t%d", i), newNumber(i), "text", fmt.Sprintf("today %d", i), "sent", noon())
 		}
 	}
 	got := rulesCheck(t, all, pendingSend{RecipientJID: policyOther, SendType: "text", Text: "hola"}, atLimit)
 	if got == nil || got.Error != "daily_send_limit" || got.Status != 429 {
-		t.Fatalf("at 10 of 10 with both switches on: got %+v, want 429 daily_send_limit", got)
+		t.Fatalf("at 10 of 10 new contacts with both switches on: got %+v, want 429 daily_send_limit", got)
 	}
 
 	zero := sendRules{DailyLimit: 0, AllowFirstMessages: true, AllowRepeatedText: true}

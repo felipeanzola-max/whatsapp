@@ -377,10 +377,14 @@ type statusResponse struct {
 	// makes the state actionable. See watchdog.go.
 	DisconnectedSeconds int64 `json:"disconnected_seconds,omitempty"`
 
-	// SendsToday of DailySendLimit, so an app can put the promise on its send
-	// button ("Send · 3 of 10 today"). See send_policy.go.
-	SendsToday     int `json:"sends_today"`
-	DailySendLimit int `json:"daily_send_limit"`
+	// NewContactsToday of NewContactLimit is the daily limit: people written
+	// to today who had no chat history before today. SendsToday is every
+	// message sent today, for information only; it is not limited.
+	// DailySendLimit is NewContactLimit under its old name. See send_policy.go.
+	SendsToday       int `json:"sends_today"`
+	NewContactsToday int `json:"new_contacts_today"`
+	NewContactLimit  int `json:"new_contact_limit"`
+	DailySendLimit   int `json:"daily_send_limit"`
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -409,8 +413,13 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		resp.DisconnectedSeconds = int64(down.Seconds())
 	}
 	resp.DailySendLimit = s.cfg.DailySendLimit
-	if n, err := countSendsSince(r.Context(), s.db, localMidnight(time.Now()), s.ownJIDs()); err == nil {
+	resp.NewContactLimit = s.cfg.DailySendLimit
+	midnight, own := localMidnight(time.Now()), s.ownJIDs()
+	if n, err := countSendsSince(r.Context(), s.db, midnight, own); err == nil {
 		resp.SendsToday = n
+	}
+	if people, err := newContactsSince(r.Context(), s.db, midnight, own); err == nil {
+		resp.NewContactsToday = len(people)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

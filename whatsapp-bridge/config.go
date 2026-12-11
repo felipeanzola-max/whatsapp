@@ -93,9 +93,11 @@ type Config struct {
 	DeviceName  string
 	FullHistory bool
 
-	// DailySendLimit (WHATSAPP_DAILY_SEND_LIMIT, default 10) caps the
-	// messages sent per local calendar day; 0 turns sending off. It and the
-	// other send rules are enforced at confirm: see send_policy.go.
+	// DailySendLimit (WHATSAPP_DAILY_SEND_LIMIT, default 100) caps the NEW
+	// contacts written to per local calendar day (people with no chat history
+	// before today); replies and existing chats are not limited. 0 turns
+	// sending off. It and the other send rules are enforced at confirm: see
+	// send_policy.go.
 	DailySendLimit int
 
 	// AllowFirstMessages (WHATSAPP_ALLOW_FIRST_MESSAGES, default false) lets
@@ -170,7 +172,7 @@ func LoadConfig() (*Config, error) {
 		BackfillWindowDays:      getenvInt("WHATSAPP_BACKFILL_WINDOW_DAYS", 14),
 		DeviceName:              getenv("WHATSAPP_DEVICE_NAME", ""),
 		FullHistory:             getenvBool("WHATSAPP_FULL_HISTORY", false),
-		DailySendLimit:          getenvInt("WHATSAPP_DAILY_SEND_LIMIT", 10),
+		DailySendLimit:          getenvInt("WHATSAPP_DAILY_SEND_LIMIT", 100),
 		AllowFirstMessages:      getenvBool("WHATSAPP_ALLOW_FIRST_MESSAGES", false),
 		AllowRepeatedText:       getenvBool("WHATSAPP_ALLOW_REPEATED_TEXT", false),
 		APIToken:                getenv("WHATSAPP_API_TOKEN", ""),
